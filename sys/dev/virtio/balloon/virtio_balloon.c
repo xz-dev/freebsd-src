@@ -447,10 +447,19 @@ vtballoon_send_page_frames(struct vtballoon_softc *sc, struct virtqueue *vq,
 	/*
 	 * Inflate and deflate operations are done synchronously. The
 	 * interrupt handler will wake us up.
+	 *
+	 * The virtqueue interrupt filter disables the interrupt when it
+	 * sees a completion, so the interrupt must be enabled again before
+	 * each sleep.  If a completion arrived while the interrupt was
+	 * disabled, virtqueue_enable_intr() returns non-zero and we retry
+	 * the dequeue instead of sleeping.
 	 */
 	VTBALLOON_LOCK(sc);
-	while ((c = virtqueue_dequeue(vq, NULL)) == NULL)
+	while ((c = virtqueue_dequeue(vq, NULL)) == NULL) {
+		if (virtqueue_enable_intr(vq) != 0)
+			continue;
 		msleep(sc, VTBALLOON_MTX(sc), 0, "vtbspf", 0);
+	}
 	VTBALLOON_UNLOCK(sc);
 
 	KASSERT(c == vq, ("unexpected balloon operation response"));
