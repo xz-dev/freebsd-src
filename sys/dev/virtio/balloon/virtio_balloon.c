@@ -32,6 +32,7 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/endian.h>
+#include <sys/eventhandler.h>
 #include <sys/kthread.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
@@ -45,6 +46,7 @@
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_page.h>
+#include <vm/vm_pageout.h>
 #include <vm/swap_pager.h>
 
 #include <machine/bus.h>
@@ -64,6 +66,8 @@ struct vtballoon_softc {
 	uint64_t		 vtballoon_features;
 	uint32_t		 vtballoon_flags;
 #define VTBALLOON_FLAG_DETACH	 0x01
+#define VTBALLOON_FLAG_GUEST_LOWMEM 0x02
+#define VTBALLOON_FLAG_WANTSIZE	 0x04
 
 	struct virtqueue	*vtballoon_inflate_vq;
 	struct virtqueue	*vtballoon_deflate_vq;
@@ -78,6 +82,10 @@ struct vtballoon_softc {
 	struct thread		*vtballoon_td;
 	uint32_t		*vtballoon_page_frames;
 	int			 vtballoon_timeout;
+
+	eventhandler_tag	 vtballoon_lowmem_tag;
+	uint64_t		 vtballoon_lowmem_deflations;
+	uint64_t		 vtballoon_lowmem_pages;
 };
 
 static struct virtio_feature_desc vtballoon_feature_desc[] = {
@@ -114,8 +122,11 @@ static vm_page_t
 		vtballoon_alloc_page(struct vtballoon_softc *);
 static void	vtballoon_free_page(struct vtballoon_softc *, vm_page_t);
 
-static int	vtballoon_sleep(struct vtballoon_softc *);
+static int	vtballoon_sleep(struct vtballoon_softc *, uint32_t *,
+		    uint32_t *);
+static bool	vtballoon_guest_lowmem_deflate(struct vtballoon_softc *);
 static void	vtballoon_thread(void *);
+static void	vtballoon_guest_lowmem(void *, int);
 static void	vtballoon_setup_sysctl(struct vtballoon_softc *);
 
 static u_int	vtballoon_inflate_limit(void);
@@ -129,7 +140,8 @@ static void	vtballoon_stats_enqueue(struct vtballoon_softc *);
 
 /* Features desired/implemented by this driver. */
 #define VTBALLOON_FEATURES		\
-    (VIRTIO_BALLOON_F_MUST_TELL_HOST | VIRTIO_BALLOON_F_STATS_VQ)
+    (VIRTIO_BALLOON_F_MUST_TELL_HOST | VIRTIO_BALLOON_F_STATS_VQ | \
+     VIRTIO_BALLOON_F_DEFLATE_ON_OOM)
 
 /* Timeout between retries when the balloon needs inflating. */
 #define VTBALLOON_LOWMEM_TIMEOUT	hz
@@ -140,6 +152,12 @@ static void	vtballoon_stats_enqueue(struct vtballoon_softc *);
  * have settled on 256, doing up to 1MB at a time.
  */
 #define VTBALLOON_PAGES_PER_REQUEST	256
+
+/*
+ * Minimum number of pages to return to the guest for each guest low memory
+ * event.  This matches the amount Linux releases from its OOM notifier.
+ */
+#define VTBALLOON_LOWMEM_PAGES		256
 
 /* Must be able to fix all pages frames in one page (segment). */
 CTASSERT(VTBALLOON_PAGES_PER_REQUEST * sizeof(uint32_t) <= PAGE_SIZE);
@@ -226,6 +244,9 @@ vtballoon_attach(device_t dev)
 		goto fail;
 	}
 
+	/* Read the host's target when the thread starts. */
+	sc->vtballoon_flags |= VTBALLOON_FLAG_WANTSIZE;
+
 	error = kthread_add(vtballoon_thread, sc, NULL, &sc->vtballoon_td,
 	    0, 0, "virtio_balloon");
 	if (error) {
@@ -235,6 +256,14 @@ vtballoon_attach(device_t dev)
 
 	virtqueue_enable_intr(sc->vtballoon_inflate_vq);
 	virtqueue_enable_intr(sc->vtballoon_deflate_vq);
+
+	/*
+	 * vm_lowmem is raised by this guest's own VM system when it is
+	 * short of memory; it is not a request from the host.
+	 */
+	if (virtio_with_feature(dev, VIRTIO_BALLOON_F_DEFLATE_ON_OOM))
+		sc->vtballoon_lowmem_tag = EVENTHANDLER_REGISTER(vm_lowmem,
+		    vtballoon_guest_lowmem, sc, LOWMEM_PRI_DEFAULT);
 
 fail:
 	if (error)
@@ -249,6 +278,11 @@ vtballoon_detach(device_t dev)
 	struct vtballoon_softc *sc;
 
 	sc = device_get_softc(dev);
+
+	if (sc->vtballoon_lowmem_tag != NULL) {
+		EVENTHANDLER_DEREGISTER(vm_lowmem, sc->vtballoon_lowmem_tag);
+		sc->vtballoon_lowmem_tag = NULL;
+	}
 
 	if (sc->vtballoon_td != NULL) {
 		VTBALLOON_LOCK(sc);
@@ -309,6 +343,7 @@ vtballoon_config_change(device_t dev)
 	sc = device_get_softc(dev);
 
 	VTBALLOON_LOCK(sc);
+	sc->vtballoon_flags |= VTBALLOON_FLAG_WANTSIZE;
 	wakeup_one(sc);
 	VTBALLOON_UNLOCK(sc);
 
@@ -612,13 +647,14 @@ vtballoon_update_size(struct vtballoon_softc *sc)
 }
 
 static int
-vtballoon_sleep(struct vtballoon_softc *sc)
+vtballoon_sleep(struct vtballoon_softc *sc, uint32_t *currentp,
+    uint32_t *desiredp)
 {
 	int rc, timeout;
 	uint32_t current, desired;
 
 	rc = 0;
-	current = sc->vtballoon_current_npages;
+	current = desired = 0;
 
 	VTBALLOON_LOCK(sc);
 	for (;;) {
@@ -627,6 +663,25 @@ vtballoon_sleep(struct vtballoon_softc *sc)
 			break;
 		}
 
+		if (sc->vtballoon_flags & VTBALLOON_FLAG_GUEST_LOWMEM)
+			break;
+
+		/*
+		 * Only follow the host's target after it changed, so that
+		 * pages returned to the guest on low memory are not taken
+		 * back until the host asks for them again.
+		 */
+		if ((sc->vtballoon_flags & VTBALLOON_FLAG_WANTSIZE) == 0) {
+			msleep(sc, VTBALLOON_MTX(sc), 0, "vtbslp", 0);
+			continue;
+		}
+
+		/*
+		 * Read the host's target together with the balloon size, with
+		 * the lock held, and return both to the caller, which must not
+		 * read them again.
+		 */
+		current = sc->vtballoon_current_npages;
 		desired = vtballoon_desired_size(sc);
 		sc->vtballoon_desired_npages = desired;
 
@@ -643,10 +698,15 @@ vtballoon_sleep(struct vtballoon_softc *sc)
 			break;
 		if (current < desired && timeout == 0)
 			break;
+		if (current == desired)
+			sc->vtballoon_flags &= ~VTBALLOON_FLAG_WANTSIZE;
 
 		msleep(sc, VTBALLOON_MTX(sc), 0, "vtbslp", timeout);
 	}
 	VTBALLOON_UNLOCK(sc);
+
+	*currentp = current;
+	*desiredp = desired;
 
 	return (rc);
 }
@@ -689,6 +749,72 @@ vtballoon_inflate_limit(void)
 	return (limit > 0 ? (u_int)MIN(limit, VTBALLOON_PAGES_PER_REQUEST) : 0);
 }
 
+/*
+ * With VIRTIO_BALLOON_F_DEFLATE_ON_OOM, the guest may take pages back from
+ * the balloon when it needs them, even if the host's target did not change.
+ * Release enough pages to bring the free page count back to the page
+ * daemon's target, but at least VTBALLOON_LOWMEM_PAGES, and do not inflate
+ * again until the host changes the target, as the Linux OOM notifier does.
+ * This is best effort: vm_lowmem events are rate limited, so it cannot
+ * guarantee that the guest avoids OOM kills.
+ */
+static bool
+vtballoon_guest_lowmem_deflate(struct vtballoon_softc *sc)
+{
+	uint32_t current, desired, npages, remaining;
+	u_int free_count, free_target;
+
+	/*
+	 * Take one snapshot of the balloon size and the free page counts
+	 * and compute the amount to release from it only.  The balloon size
+	 * is changed only by this thread, so it cannot change before it is
+	 * used below.
+	 */
+	VTBALLOON_LOCK(sc);
+	if ((sc->vtballoon_flags & VTBALLOON_FLAG_GUEST_LOWMEM) == 0) {
+		VTBALLOON_UNLOCK(sc);
+		return (false);
+	}
+	sc->vtballoon_flags &= ~VTBALLOON_FLAG_GUEST_LOWMEM;
+	current = sc->vtballoon_current_npages;
+	free_count = vm_free_count();
+	free_target = vm_cnt.v_free_target;
+	VTBALLOON_UNLOCK(sc);
+
+	npages = free_target > free_count ? free_target - free_count : 0;
+	npages = MAX(npages, VTBALLOON_LOWMEM_PAGES);
+	npages = MIN(npages, current);
+
+	for (remaining = npages; remaining > 0;) {
+		uint32_t n;
+
+		n = MIN(remaining, VTBALLOON_PAGES_PER_REQUEST);
+		vtballoon_deflate(sc, n);
+		vtballoon_update_size(sc);
+		remaining -= n;
+	}
+
+	/*
+	 * Keep following the host only if it wants a smaller balloon.  Read
+	 * the host's target and the balloon size together.
+	 */
+	VTBALLOON_LOCK(sc);
+	if (npages != 0) {
+		sc->vtballoon_lowmem_deflations++;
+		sc->vtballoon_lowmem_pages += npages;
+	}
+	current = sc->vtballoon_current_npages;
+	desired = vtballoon_desired_size(sc);
+	sc->vtballoon_desired_npages = desired;
+	if (desired < current)
+		sc->vtballoon_flags |= VTBALLOON_FLAG_WANTSIZE;
+	else
+		sc->vtballoon_flags &= ~VTBALLOON_FLAG_WANTSIZE;
+	VTBALLOON_UNLOCK(sc);
+
+	return (true);
+}
+
 static void
 vtballoon_thread(void *xsc)
 {
@@ -698,11 +824,11 @@ vtballoon_thread(void *xsc)
 	sc = xsc;
 
 	for (;;) {
-		if (vtballoon_sleep(sc) != 0)
+		if (vtballoon_sleep(sc, &current, &desired) != 0)
 			break;
 
-		current = sc->vtballoon_current_npages;
-		desired = sc->vtballoon_desired_npages;
+		if (vtballoon_guest_lowmem_deflate(sc))
+			continue;
 
 		if (desired != current) {
 			if (desired > current)
@@ -801,8 +927,14 @@ vtballoon_update_stats(struct vtballoon_softc *sc)
 	vtballoon_snapshot(sc, &ss);
 	idx = 0;
 
-	/* As on Linux, pages held by the balloon are not part of the total. */
-	total = ss.page_count - MIN(ss.page_count, ss.balloon_npages);
+	/*
+	 * As on Linux, pages held by the balloon are not part of the
+	 * guest's memory unless the guest may take them back under memory
+	 * pressure.
+	 */
+	total = ss.page_count;
+	if ((sc->vtballoon_features & VIRTIO_BALLOON_F_DEFLATE_ON_OOM) == 0)
+		total -= MIN(total, ss.balloon_npages);
 
 	/*
 	 * Estimate how much memory could be used without pushing the guest
@@ -873,6 +1005,26 @@ vtballoon_stats_enqueue(struct vtballoon_softc *sc)
 	KASSERT(error == 0, ("error enqueuing stats to virtqueue"));
 }
 
+/*
+ * Called from the page daemon when this guest is short of free pages.
+ * Let the balloon thread return some pages to the VM system.
+ */
+static void
+vtballoon_guest_lowmem(void *arg, int flags)
+{
+	struct vtballoon_softc *sc;
+
+	sc = arg;
+
+	if ((flags & VM_LOW_PAGES) == 0)
+		return;
+
+	VTBALLOON_LOCK(sc);
+	sc->vtballoon_flags |= VTBALLOON_FLAG_GUEST_LOWMEM;
+	wakeup_one(sc);
+	VTBALLOON_UNLOCK(sc);
+}
+
 static void
 vtballoon_setup_sysctl(struct vtballoon_softc *sc)
 {
@@ -893,4 +1045,12 @@ vtballoon_setup_sysctl(struct vtballoon_softc *sc)
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "current",
 	    CTLFLAG_RD, &sc->vtballoon_current_npages, sizeof(uint32_t),
 	    "Current balloon size in pages");
+
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "guest_lowmem_deflations",
+	    CTLFLAG_RD, &sc->vtballoon_lowmem_deflations, 0,
+	    "Number of deflations due to guest low memory");
+
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "guest_lowmem_pages_freed",
+	    CTLFLAG_RD, &sc->vtballoon_lowmem_pages, 0,
+	    "Pages returned to the guest due to guest low memory");
 }

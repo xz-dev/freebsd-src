@@ -84,7 +84,9 @@ even though most of that memory can be reclaimed.
 .It Dv VIRTIO_BALLOON_S_MEMTOT
 The memory managed by the virtual memory system,
 .Va v_page_count .
-Pages held by the balloon are not included.
+Pages held by the balloon are not included, unless the
+.Dv VIRTIO_BALLOON_F_DEFLATE_ON_OOM
+feature was negotiated, in which case the guest may take them back.
 .It Dv VIRTIO_BALLOON_S_AVAIL
 An estimate of the memory that can be used without paging: the free and
 inactive pages above the page daemon targets,
@@ -112,8 +114,40 @@ and
 .Dv VIRTIO_BALLOON_S_HTLB_PGFAIL )
 and the statistics with tags 10 to 15 are not reported, as there are no
 matching counters.
+.Pp
+If the hypervisor allows it, the driver returns memory from the balloon
+to the guest when the guest itself runs low on memory.
+Each low memory event raised by the page daemon releases enough pages to
+bring the number of free pages back to the page daemon's target, and at
+least 256 pages.
+The balloon is not inflated again until the hypervisor changes the
+requested balloon size.
+This is done on a best effort basis and does not guarantee that
+processes are not killed when the guest runs out of memory.
+Low memory events are raised at most once every
+.Va vm.lowmem_period
+seconds, and the page daemon may start killing processes after
+.Va vm.pageout_oom_seq
+unsuccessful scans.
+.Sh SYSCTL VARIABLES
+The following variables are available as
+.Xr sysctl 8
+variables:
+.Bl -tag -width indent
+.It Va dev.vtballoon.%d.desired
+Balloon size requested by the hypervisor, in pages.
+.It Va dev.vtballoon.%d.current
+Current balloon size, in pages.
+.It Va dev.vtballoon.%d.guest_lowmem_deflations
+Number of times pages were returned to the guest because it was low on
+memory.
+.It Va dev.vtballoon.%d.guest_lowmem_pages_freed
+Total number of pages returned to the guest because it was low on
+memory.
+.El
 .Sh SEE ALSO
-.Xr virtio 4
+.Xr virtio 4 ,
+.Xr sysctl 8
 .Sh HISTORY
 The
 .Nm
