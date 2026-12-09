@@ -25,7 +25,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd January 22, 2012
+.Dd December 9, 2026
 .Dt VIRTIO_BALLOON 4
 .Os
 .Sh NAME
@@ -46,6 +46,72 @@ The memory balloon allows the guest to, at the request of the
 hypervisor, return memory allocated to the hypervisor so it can
 be made available to other guests.
 The hypervisor can later signal the balloon to return the memory.
+.Pp
+If the hypervisor supports it, the driver also reports guest memory
+statistics to the hypervisor on request.
+The VirtIO statistics follow the Linux memory model, and
+.Fx
+has no exact equivalent for some of them.
+They are derived from the generic virtual memory counters, which are
+also available as
+.Va vm.stats.vm.*
+.Xr sysctl 8
+variables.
+All values of one report are taken from the counters in a single pass.
+The counters are updated concurrently, so the values are not an exact
+snapshot of one instant.
+Memory sizes are reported in bytes.
+.Bl -tag -width "VIRTIO_BALLOON_S_MEMFREE"
+.It Dv VIRTIO_BALLOON_S_SWAP_IN , VIRTIO_BALLOON_S_SWAP_OUT
+The amount of memory paged in from and out to swap,
+.Va v_swappgsin
+and
+.Va v_swappgsout .
+.It Dv VIRTIO_BALLOON_S_MAJFLT
+The number of page faults that required the pager to read the page,
+.Va v_io_faults .
+.It Dv VIRTIO_BALLOON_S_MINFLT
+The number of page faults resolved without I/O,
+.Va v_vm_faults
+minus
+.Va v_io_faults .
+Linux reports the total number of page faults instead.
+.It Dv VIRTIO_BALLOON_S_MEMFREE
+Free memory,
+.Va v_free_count .
+This does not include inactive pages, the ZFS ARC or the buffer cache,
+even though most of that memory can be reclaimed.
+.It Dv VIRTIO_BALLOON_S_MEMTOT
+The memory managed by the virtual memory system,
+.Va v_page_count .
+Pages held by the balloon are not included.
+.It Dv VIRTIO_BALLOON_S_AVAIL
+An estimate of the memory that can be used without paging: the free and
+inactive pages above the page daemon targets,
+.Bd -literal -offset indent
+max(v_free_count - v_free_target, 0) +
+max(v_inactive_count - v_inactive_target, 0)
+.Ed
+.Pp
+Only the generic counters are used.
+The ZFS ARC, the buffer cache and other kernel caches are not included,
+and inactive pages may be dirty or anonymous and need to be paged out
+before they can be reused.
+.It Dv VIRTIO_BALLOON_S_CACHES
+The size of the inactive queue,
+.Va v_inactive_count .
+This is an approximation:
+.Fx
+does not keep file and anonymous pages on separate queues, so the
+inactive queue also contains anonymous pages.
+.El
+.Pp
+The huge page statistics
+.Dv ( VIRTIO_BALLOON_S_HTLB_PGALLOC
+and
+.Dv VIRTIO_BALLOON_S_HTLB_PGFAIL )
+and the statistics with tags 10 to 15 are not reported, as there are no
+matching counters.
 .Sh SEE ALSO
 .Xr virtio 4
 .Sh HISTORY
