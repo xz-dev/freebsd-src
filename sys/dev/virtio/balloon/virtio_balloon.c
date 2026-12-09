@@ -40,9 +40,12 @@
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <sys/queue.h>
+#include <sys/vmmeter.h>
 
 #include <vm/vm.h>
+#include <vm/vm_extern.h>
 #include <vm/vm_page.h>
+#include <vm/swap_pager.h>
 
 #include <machine/bus.h>
 #include <machine/resource.h>
@@ -109,6 +112,8 @@ static void	vtballoon_free_page(struct vtballoon_softc *, vm_page_t);
 static int	vtballoon_sleep(struct vtballoon_softc *);
 static void	vtballoon_thread(void *);
 static void	vtballoon_setup_sysctl(struct vtballoon_softc *);
+
+static u_int	vtballoon_inflate_limit(void);
 
 #define vtballoon_modern(_sc) \
     (((_sc)->vtballoon_features & VIRTIO_F_VERSION_1) != 0)
@@ -333,12 +338,19 @@ vtballoon_inflate(struct vtballoon_softc *sc, int npages)
 {
 	struct virtqueue *vq;
 	vm_page_t m;
+	u_int limit;
 	int i;
 
 	vq = sc->vtballoon_inflate_vq;
 
 	if (npages > VTBALLOON_PAGES_PER_REQUEST)
 		npages = VTBALLOON_PAGES_PER_REQUEST;
+
+	limit = vtballoon_inflate_limit();
+	if (npages > limit) {
+		npages = limit;
+		sc->vtballoon_timeout = VTBALLOON_LOWMEM_TIMEOUT;
+	}
 
 	for (i = 0; i < npages; i++) {
 		if ((m = vtballoon_alloc_page(sc)) == NULL) {
@@ -535,6 +547,44 @@ vtballoon_sleep(struct vtballoon_softc *sc)
 	VTBALLOON_UNLOCK(sc);
 
 	return (rc);
+}
+
+/*
+ * Balloon pages are wired and cannot be reclaimed by the page daemon.  If
+ * inflating leaves the free page count below the page daemon's target with
+ * nothing left to reclaim, the page daemon concludes that the system is out
+ * of memory and starts killing processes.  Only take pages that the page
+ * daemon can give back: free pages above its target, inactive pages above
+ * the inactive queue target, and, while swap space is available, pages in
+ * the laundry queue.  If the host asks for more, the balloon stays smaller
+ * than the target and inflating is retried later.
+ *
+ * The page counters are updated concurrently, and the VM system provides
+ * no way to read them atomically as a set.  Read each of them exactly once
+ * into a local variable and compute the limit from those copies only, so
+ * that the result is not derived from values read at different times.
+ */
+static u_int
+vtballoon_inflate_limit(void)
+{
+	int64_t limit;
+	u_int free_count, free_target, inactive, inactive_target, laundry;
+	bool swap_full;
+
+	free_count = vm_free_count();
+	free_target = vm_cnt.v_free_target;
+	inactive = vm_inactive_count();
+	inactive_target = vm_cnt.v_inactive_target;
+	laundry = vm_laundry_count();
+	swap_full = atomic_load_bool(&swap_pager_almost_full);
+
+	limit = (int64_t)free_count - free_target;
+	if (inactive > inactive_target)
+		limit += inactive - inactive_target;
+	if (!swap_full)
+		limit += laundry;
+
+	return (limit > 0 ? (u_int)MIN(limit, VTBALLOON_PAGES_PER_REQUEST) : 0);
 }
 
 static void
