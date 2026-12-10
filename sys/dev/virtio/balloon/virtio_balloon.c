@@ -32,6 +32,7 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/endian.h>
+#include <sys/eventhandler.h>
 #include <sys/kthread.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
@@ -40,6 +41,7 @@
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <sys/queue.h>
+#include <sys/vmmeter.h>
 
 #include <vm/vm.h>
 #include <vm/vm_page.h>
@@ -61,6 +63,7 @@ struct vtballoon_softc {
 	uint64_t		 vtballoon_features;
 	uint32_t		 vtballoon_flags;
 #define VTBALLOON_FLAG_DETACH	 0x01
+#define VTBALLOON_FLAG_OOM	 0x02
 
 	struct virtqueue	*vtballoon_inflate_vq;
 	struct virtqueue	*vtballoon_deflate_vq;
@@ -72,6 +75,7 @@ struct vtballoon_softc {
 	struct thread		*vtballoon_td;
 	uint32_t		*vtballoon_page_frames;
 	int			 vtballoon_timeout;
+	eventhandler_tag	 vtballoon_oom_tag;
 };
 
 static struct virtio_feature_desc vtballoon_feature_desc[] = {
@@ -109,6 +113,9 @@ static void	vtballoon_free_page(struct vtballoon_softc *, vm_page_t);
 static int	vtballoon_sleep(struct vtballoon_softc *);
 static void	vtballoon_thread(void *);
 static void	vtballoon_setup_sysctl(struct vtballoon_softc *);
+
+static u_int	vtballoon_inflate_limit(void);
+static void	vtballoon_vm_oom(void *, int, u_long *);
 
 #define vtballoon_modern(_sc) \
     (((_sc)->vtballoon_features & VIRTIO_F_VERSION_1) != 0)
@@ -219,6 +226,9 @@ vtballoon_attach(device_t dev)
 	virtqueue_enable_intr(sc->vtballoon_inflate_vq);
 	virtqueue_enable_intr(sc->vtballoon_deflate_vq);
 
+	sc->vtballoon_oom_tag = EVENTHANDLER_REGISTER(vm_oom,
+	    vtballoon_vm_oom, sc, EVENTHANDLER_PRI_ANY);
+
 fail:
 	if (error)
 		vtballoon_detach(dev);
@@ -232,6 +242,11 @@ vtballoon_detach(device_t dev)
 	struct vtballoon_softc *sc;
 
 	sc = device_get_softc(dev);
+
+	if (sc->vtballoon_oom_tag != NULL) {
+		EVENTHANDLER_DEREGISTER(vm_oom, sc->vtballoon_oom_tag);
+		sc->vtballoon_oom_tag = NULL;
+	}
 
 	if (sc->vtballoon_td != NULL) {
 		VTBALLOON_LOCK(sc);
@@ -265,7 +280,9 @@ vtballoon_config_change(device_t dev)
 
 	sc = device_get_softc(dev);
 
+	/* The host may have changed the target: follow it again. */
 	VTBALLOON_LOCK(sc);
+	sc->vtballoon_flags &= ~VTBALLOON_FLAG_OOM;
 	wakeup_one(sc);
 	VTBALLOON_UNLOCK(sc);
 
@@ -333,12 +350,19 @@ vtballoon_inflate(struct vtballoon_softc *sc, int npages)
 {
 	struct virtqueue *vq;
 	vm_page_t m;
+	u_int limit;
 	int i;
 
 	vq = sc->vtballoon_inflate_vq;
 
 	if (npages > VTBALLOON_PAGES_PER_REQUEST)
 		npages = VTBALLOON_PAGES_PER_REQUEST;
+
+	limit = vtballoon_inflate_limit();
+	if (npages > limit) {
+		npages = limit;
+		sc->vtballoon_timeout = VTBALLOON_LOWMEM_TIMEOUT;
+	}
 
 	for (i = 0; i < npages; i++) {
 		if ((m = vtballoon_alloc_page(sc)) == NULL) {
@@ -527,7 +551,8 @@ vtballoon_sleep(struct vtballoon_softc *sc)
 
 		if (current > desired)
 			break;
-		if (current < desired && timeout == 0)
+		if (current < desired && timeout == 0 &&
+		    (sc->vtballoon_flags & VTBALLOON_FLAG_OOM) == 0)
 			break;
 
 		msleep(sc, VTBALLOON_MTX(sc), 0, "vtbslp", timeout);
@@ -535,6 +560,46 @@ vtballoon_sleep(struct vtballoon_softc *sc)
 	VTBALLOON_UNLOCK(sc);
 
 	return (rc);
+}
+
+/*
+ * Balloon pages are wired and cannot be reclaimed by the page daemon.  The
+ * page daemon keeps the free page count at v_free_target by reclaiming
+ * cached pages and paging out to swap, and it kills processes when it
+ * cannot.  Only take free pages above v_free_target, so that inflating
+ * never creates a shortage by itself: as memory is used elsewhere, the page
+ * daemon frees cached pages and the balloon takes them on its next attempt.
+ * If the host asks for more, the balloon stays smaller than the target and
+ * inflating is retried later.
+ */
+static u_int
+vtballoon_inflate_limit(void)
+{
+	u_int free_count, free_target;
+
+	free_count = vm_free_count();
+	free_target = vm_cnt.v_free_target;
+
+	if (free_count <= free_target)
+		return (0);
+	return (MIN(free_count - free_target, VTBALLOON_PAGES_PER_REQUEST));
+}
+
+/*
+ * The VM system is about to kill a process.  Stop inflating until the host
+ * changes the target, so that the balloon does not take the memory that
+ * the kill frees.
+ */
+static void
+vtballoon_vm_oom(void *arg, int shortage __unused, u_long *freed __unused)
+{
+	struct vtballoon_softc *sc;
+
+	sc = arg;
+
+	VTBALLOON_LOCK(sc);
+	sc->vtballoon_flags |= VTBALLOON_FLAG_OOM;
+	VTBALLOON_UNLOCK(sc);
 }
 
 static void
