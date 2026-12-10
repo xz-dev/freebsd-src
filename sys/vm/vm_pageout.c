@@ -1946,6 +1946,7 @@ vm_pageout_oom(int shortage)
 	vm_offset_t size, bigsize;
 	struct thread *td;
 	struct vmspace *vm;
+	u_long freed;
 	int now;
 	bool breakout;
 
@@ -1969,6 +1970,16 @@ vm_pageout_oom(int shortage)
 	}
 	vm_oom_ratelim_last = now;
 	mtx_unlock(&vm_oom_ratelim_mtx);
+
+	/*
+	 * Let the subsystems that hold memory which they can give back on
+	 * demand, such as a memory balloon, free some before resorting to
+	 * killing a process.
+	 */
+	freed = 0;
+	EVENTHANDLER_INVOKE(vm_oom, shortage, &freed);
+	if (freed > 0)
+		return;
 
 	/*
 	 * We keep the process bigproc locked once we find it to keep anyone

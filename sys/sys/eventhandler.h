@@ -208,6 +208,15 @@ EVENTHANDLER_DECLARE(vm_lowmem, vm_lowmem_handler_t);
 /* Some of mbuf(9) zones reached maximum */
 EVENTHANDLER_DECLARE(mbuf_lowmem, vm_lowmem_handler_t);
 
+/*
+ * Out of memory event, raised before the VM system kills a process to free
+ * memory.  The second argument is the reason (VM_OOM_* in vm/vm_pageout.h).
+ * Handlers may sleep, and add the number of pages they freed to the third
+ * argument; if any were freed, no process is killed this time.
+ */
+typedef void (*vm_oom_handler_t)(void *, int, u_long *);
+EVENTHANDLER_DECLARE(vm_oom, vm_oom_handler_t);
+
 /* Root mounted event */
 typedef void (*mountroot_handler_t)(void *);
 EVENTHANDLER_DECLARE(mountroot, mountroot_handler_t);
