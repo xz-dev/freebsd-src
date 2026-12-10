@@ -84,7 +84,9 @@ even though most of that memory can be reclaimed.
 .It Dv VIRTIO_BALLOON_S_MEMTOT
 The memory managed by the virtual memory system,
 .Va v_page_count .
-Pages held by the balloon are not included.
+Pages held by the balloon are not included, unless the
+.Dv VIRTIO_BALLOON_F_DEFLATE_ON_OOM
+feature was negotiated, in which case the guest may take them back.
 .It Dv VIRTIO_BALLOON_S_AVAIL
 An estimate of the memory that can be used without paging: the free and
 inactive pages above the page daemon targets,
@@ -112,8 +114,34 @@ and
 .Dv VIRTIO_BALLOON_S_HTLB_PGFAIL )
 and the statistics with tags 10 to 15 are not reported, as there are no
 matching counters.
+.Pp
+The balloon only takes free pages above the page daemon's target.
+When the guest is about to kill a process because it is out of memory,
+the balloon stops inflating until the hypervisor changes the requested
+balloon size.
+If the hypervisor allows it
+.Pq Dv VIRTIO_BALLOON_F_DEFLATE_ON_OOM ,
+the driver also returns enough pages to bring the number of free pages
+back to the page daemon's target, and at least 256 pages, and no process
+is killed this time.
+.Sh SYSCTL VARIABLES
+The following variables are available as
+.Xr sysctl 8
+variables:
+.Bl -tag -width indent
+.It Va dev.vtballoon.%d.desired
+Balloon size requested by the hypervisor, in pages.
+.It Va dev.vtballoon.%d.current
+Current balloon size, in pages.
+.It Va dev.vtballoon.%d.oom_deflations
+Number of times pages were returned to the guest instead of killing a
+process.
+.It Va dev.vtballoon.%d.oom_pages_freed
+Total number of pages returned to the guest instead of killing a process.
+.El
 .Sh SEE ALSO
-.Xr virtio 4
+.Xr virtio 4 ,
+.Xr sysctl 8
 .Sh HISTORY
 The
 .Nm

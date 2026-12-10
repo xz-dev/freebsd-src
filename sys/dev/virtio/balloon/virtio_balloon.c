@@ -65,6 +65,7 @@ struct vtballoon_softc {
 	uint32_t		 vtballoon_flags;
 #define VTBALLOON_FLAG_DETACH	 0x01
 #define VTBALLOON_FLAG_OOM	 0x02
+#define VTBALLOON_FLAG_OOM_DEFLATE 0x04
 
 	struct virtqueue	*vtballoon_inflate_vq;
 	struct virtqueue	*vtballoon_deflate_vq;
@@ -80,6 +81,9 @@ struct vtballoon_softc {
 	uint32_t		*vtballoon_page_frames;
 	int			 vtballoon_timeout;
 	eventhandler_tag	 vtballoon_oom_tag;
+	uint64_t		 vtballoon_oom_deflations;
+	uint64_t		 vtballoon_oom_pages;
+	uint32_t		 vtballoon_oom_last;
 };
 
 static struct virtio_feature_desc vtballoon_feature_desc[] = {
@@ -117,6 +121,7 @@ static vm_page_t
 static void	vtballoon_free_page(struct vtballoon_softc *, vm_page_t);
 
 static int	vtballoon_sleep(struct vtballoon_softc *);
+static bool	vtballoon_oom_deflate(struct vtballoon_softc *);
 static void	vtballoon_thread(void *);
 static void	vtballoon_setup_sysctl(struct vtballoon_softc *);
 
@@ -132,10 +137,19 @@ static void	vtballoon_stats_enqueue(struct vtballoon_softc *);
 
 /* Features desired/implemented by this driver. */
 #define VTBALLOON_FEATURES		\
-    (VIRTIO_BALLOON_F_MUST_TELL_HOST | VIRTIO_BALLOON_F_STATS_VQ)
+    (VIRTIO_BALLOON_F_MUST_TELL_HOST | VIRTIO_BALLOON_F_STATS_VQ | \
+     VIRTIO_BALLOON_F_DEFLATE_ON_OOM)
 
 /* Timeout between retries when the balloon needs inflating. */
 #define VTBALLOON_LOWMEM_TIMEOUT	hz
+
+/*
+ * Minimum number of pages to return to the guest when it is about to kill
+ * a process, the amount Linux releases from its OOM notifier, and how long
+ * to wait for the balloon thread to return them.
+ */
+#define VTBALLOON_OOM_PAGES		256
+#define VTBALLOON_OOM_TIMEOUT		hz
 
 /*
  * Maximum number of pages we'll request to inflate or deflate
@@ -640,6 +654,9 @@ vtballoon_sleep(struct vtballoon_softc *sc)
 			break;
 		}
 
+		if (sc->vtballoon_flags & VTBALLOON_FLAG_OOM_DEFLATE)
+			break;
+
 		desired = vtballoon_desired_size(sc);
 		sc->vtballoon_desired_npages = desired;
 
@@ -691,18 +708,73 @@ vtballoon_inflate_limit(void)
 /*
  * The VM system is about to kill a process.  Stop inflating until the host
  * changes the target, so that the balloon does not take the memory that
- * the kill frees.
+ * the kill frees.  With VIRTIO_BALLOON_F_DEFLATE_ON_OOM, the guest may also
+ * take pages back from the balloon: as the Linux OOM notifier does, return
+ * some and report them, so that no process is killed this time.  The pages
+ * are returned by the balloon thread, which owns them.
  */
 static void
-vtballoon_vm_oom(void *arg, int shortage __unused, u_long *freed __unused)
+vtballoon_vm_oom(void *arg, int shortage __unused, u_long *freed)
 {
 	struct vtballoon_softc *sc;
+	uint64_t gen;
 
 	sc = arg;
 
 	VTBALLOON_LOCK(sc);
 	sc->vtballoon_flags |= VTBALLOON_FLAG_OOM;
+	if (virtio_with_feature(sc->vtballoon_dev,
+	    VIRTIO_BALLOON_F_DEFLATE_ON_OOM) &&
+	    sc->vtballoon_current_npages > 0) {
+		gen = sc->vtballoon_oom_deflations;
+		sc->vtballoon_flags |= VTBALLOON_FLAG_OOM_DEFLATE;
+		wakeup_one(sc);
+		msleep(&sc->vtballoon_oom_deflations, VTBALLOON_MTX(sc), 0,
+		    "vtboom", VTBALLOON_OOM_TIMEOUT);
+		if (sc->vtballoon_oom_deflations != gen)
+			*freed += sc->vtballoon_oom_last;
+	}
 	VTBALLOON_UNLOCK(sc);
+}
+
+/*
+ * Return enough pages to bring the free page count back to the page
+ * daemon's target, but at least VTBALLOON_OOM_PAGES, if requested by
+ * vtballoon_vm_oom().
+ */
+static bool
+vtballoon_oom_deflate(struct vtballoon_softc *sc)
+{
+	uint32_t npages, remaining, n;
+	u_int free_count, free_target;
+
+	VTBALLOON_LOCK(sc);
+	if ((sc->vtballoon_flags & VTBALLOON_FLAG_OOM_DEFLATE) == 0) {
+		VTBALLOON_UNLOCK(sc);
+		return (false);
+	}
+	sc->vtballoon_flags &= ~VTBALLOON_FLAG_OOM_DEFLATE;
+	free_count = vm_free_count();
+	free_target = vm_cnt.v_free_target;
+	npages = free_target > free_count ? free_target - free_count : 0;
+	npages = MAX(npages, VTBALLOON_OOM_PAGES);
+	npages = MIN(npages, sc->vtballoon_current_npages);
+	VTBALLOON_UNLOCK(sc);
+
+	for (remaining = npages; remaining > 0; remaining -= n) {
+		n = MIN(remaining, VTBALLOON_PAGES_PER_REQUEST);
+		vtballoon_deflate(sc, n);
+	}
+	vtballoon_update_size(sc);
+
+	VTBALLOON_LOCK(sc);
+	sc->vtballoon_oom_deflations++;
+	sc->vtballoon_oom_pages += npages;
+	sc->vtballoon_oom_last = npages;
+	wakeup(&sc->vtballoon_oom_deflations);
+	VTBALLOON_UNLOCK(sc);
+
+	return (true);
 }
 
 static void
@@ -716,6 +788,9 @@ vtballoon_thread(void *xsc)
 	for (;;) {
 		if (vtballoon_sleep(sc) != 0)
 			break;
+
+		if (vtballoon_oom_deflate(sc))
+			continue;
 
 		current = sc->vtballoon_current_npages;
 		desired = sc->vtballoon_desired_npages;
@@ -817,8 +892,14 @@ vtballoon_update_stats(struct vtballoon_softc *sc)
 	vtballoon_snapshot(sc, &ss);
 	idx = 0;
 
-	/* As on Linux, pages held by the balloon are not part of the total. */
-	total = ss.page_count - MIN(ss.page_count, ss.balloon_npages);
+	/*
+	 * As on Linux, pages held by the balloon are not part of the
+	 * guest's memory unless the guest may take them back under memory
+	 * pressure.
+	 */
+	total = ss.page_count;
+	if ((sc->vtballoon_features & VIRTIO_BALLOON_F_DEFLATE_ON_OOM) == 0)
+		total -= MIN(total, ss.balloon_npages);
 
 	/*
 	 * Estimate how much memory could be used without pushing the guest
@@ -909,4 +990,12 @@ vtballoon_setup_sysctl(struct vtballoon_softc *sc)
 	SYSCTL_ADD_UINT(ctx, child, OID_AUTO, "current",
 	    CTLFLAG_RD, &sc->vtballoon_current_npages, sizeof(uint32_t),
 	    "Current balloon size in pages");
+
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "oom_deflations",
+	    CTLFLAG_RD, &sc->vtballoon_oom_deflations, 0,
+	    "Times pages were returned to the guest instead of an OOM kill");
+
+	SYSCTL_ADD_U64(ctx, child, OID_AUTO, "oom_pages_freed",
+	    CTLFLAG_RD, &sc->vtballoon_oom_pages, 0,
+	    "Pages returned to the guest instead of an OOM kill");
 }
